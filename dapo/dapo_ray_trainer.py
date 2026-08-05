@@ -39,6 +39,7 @@ from verl.trainer.ppo.ray_trainer import (
 from verl.trainer.ppo.reward import extract_reward
 from verl.utils.checkpoint.checkpoint_manager import should_save_ckpt_esi
 from verl.utils.metric import reduce_metrics
+from verl.utils.probe_filter import maybe_create_probe_filter
 from verl.utils.profiler import marked_timer
 
 
@@ -78,6 +79,25 @@ class RayDAPOTrainer(RayPPOTrainer):
 
         return batch
 
+    def _probe_filter_dir(self, global_step_folder):
+        return os.path.join(global_step_folder, "probe_filter")
+
+    def _save_checkpoint(self):
+        super()._save_checkpoint()
+        if getattr(self, "probe_filter", None) is not None:
+            folder = os.path.join(self.config.trainer.default_local_dir, f"global_step_{self.global_steps}")
+            self.probe_filter.save(self._probe_filter_dir(folder))
+
+    def _load_checkpoint(self):
+        ret = super()._load_checkpoint()
+        if getattr(self, "probe_filter", None) is not None and self.global_steps > 0:
+            if self.config.trainer.resume_mode == "resume_path" and self.config.trainer.resume_from_path:
+                folder = self.config.trainer.resume_from_path
+            else:
+                folder = os.path.join(self.config.trainer.default_local_dir, f"global_step_{self.global_steps}")
+            self.probe_filter.load(self._probe_filter_dir(folder), step=self.global_steps)
+        return ret
+
     def fit(self):
         """
         The training loop of PPO.
@@ -100,9 +120,21 @@ class RayDAPOTrainer(RayPPOTrainer):
         self.gen_steps = 0
         self.max_steps_duration = 0
 
+        # Probe-based prompt pre-selection (arm E); None unless algorithm.probe_filter.enable
+        self.probe_filter = maybe_create_probe_filter(self.config)
+
         # load checkpoint before doing anything
         self._load_checkpoint()
         self.checkpoint_manager.update_weights()
+
+        # online probe: the extraction model's weights are not checkpointed, so
+        # re-sync from the just-restored actor and refit before the first select
+        if self.probe_filter is not None and self.probe_filter.online and self.global_steps > 0:
+            print(f"[probe_filter] online resume: syncing policy weights at step {self.global_steps}")
+            state_dict = self.actor_rollout_wg.get_actor_hf_state_dict()[0]
+            self.probe_filter.update_policy_weights(state_dict, step=self.global_steps)
+            del state_dict
+            self.probe_filter.refit_online(step=self.global_steps)
 
         # perform validation before training
         # currently, we only support validation using the reward_function.
@@ -134,6 +166,8 @@ class RayDAPOTrainer(RayPPOTrainer):
         batch = None
         num_prompt_in_batch = 0
         num_gen_batches = 0
+        num_zero_adv_prompts = 0
+        num_gen_prompts = 0
         current_epoch = self.global_steps // len(self.train_dataloader)
 
         for epoch in range(current_epoch, self.config.trainer.total_epochs):
@@ -151,6 +185,19 @@ class RayDAPOTrainer(RayPPOTrainer):
 
                 new_batch: DataProto = DataProto.from_single_dict(batch_dict)
                 new_batch.meta_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
+                if self.probe_filter is not None:
+                    # Probe pre-selection: subset the prompt pool BEFORE _get_gen_batch,
+                    # which pops raw_prompt and mutates new_batch. keep_idxs is None
+                    # during warmup (probe not yet fitted) -> vanilla Lilo full pool.
+                    with marked_timer("probe_select", timing_raw):
+                        pf_pids = [ei["problem_id"] for ei in new_batch.non_tensor_batch["extra_info"]]
+                        pf_prompts = [m[0]["content"] for m in new_batch.non_tensor_batch["raw_prompt"]]
+                        keep_idxs, pf_metrics = self.probe_filter.select(
+                            pf_pids, pf_prompts, step=self.global_steps
+                        )
+                    metrics.update(pf_metrics)
+                    if keep_idxs is not None:
+                        new_batch = new_batch[keep_idxs]
                 num_gen_batches += 1
                 gen_batch = self._get_gen_batch(new_batch)
                 gen_batch_output = gen_batch.repeat(
@@ -232,6 +279,18 @@ class RayDAPOTrainer(RayPPOTrainer):
                         else:
                             new_batch.batch["token_level_rewards"] = new_batch.batch["token_level_scores"]
 
+                    # Diagnostics only: a prompt group whose rollouts all share the same
+                    # sequence score has exactly zero GRPO advantage. Counted over every
+                    # generation batch, whether or not filter_groups is enabled.
+                    seq_scores = new_batch.batch["token_level_scores"].sum(dim=-1).numpy()
+                    prompt_uid2scores = defaultdict(list)
+                    for uid, seq_score in zip(new_batch.non_tensor_batch["uid"], seq_scores, strict=True):
+                        prompt_uid2scores[uid].append(seq_score)
+                    num_zero_adv_prompts += sum(
+                        1 for vals in prompt_uid2scores.values() if len(vals) > 1 and np.std(vals) == 0
+                    )
+                    num_gen_prompts += len(prompt_uid2scores)
+
                     if not self.config.algorithm.filter_groups.enable:
                         batch = new_batch
                     else:  # NOTE: When prompts after filtering is less than train batch size,
@@ -254,44 +313,112 @@ class RayDAPOTrainer(RayPPOTrainer):
                         ):
                             prompt_uid2metric_vals[uid].append(metric_val)
 
-                        prompt_uid2metric_std = {}
-                        for prompt_uid, metric_vals in prompt_uid2metric_vals.items():
-                            prompt_uid2metric_std[prompt_uid] = np.std(metric_vals)
+                        selection_mode = self.config.algorithm.filter_groups.get("selection_mode", "filter")
+                        if selection_mode == "learnability":
+                            # LILO (arXiv:2502.12272, Alg. 2, small-N_train regime): score every
+                            # prompt group of the single oversampled pool by learnability
+                            # p_hat * (1 - p_hat) and train on exactly the top train_batch_size
+                            # groups. The training rollouts ARE the scoring rollouts, and there
+                            # is exactly one generation batch per step (no accumulation loop).
+                            prompt_uid2learnability = {}
+                            for prompt_uid, metric_vals in prompt_uid2metric_vals.items():
+                                p_hat = float(np.mean(metric_vals))
+                                prompt_uid2learnability[prompt_uid] = p_hat * (1.0 - p_hat)
 
-                        kept_prompt_uids = [
-                            uid
-                            for uid, std in prompt_uid2metric_std.items()
-                            if std > 0 or len(prompt_uid2metric_vals[uid]) == 1
-                        ]
-                        num_prompt_in_batch += len(kept_prompt_uids)
+                            prompt_bsz = self.config.data.train_batch_size
+                            assert len(prompt_uid2learnability) >= prompt_bsz, (
+                                f"LILO pool has {len(prompt_uid2learnability)} prompt groups"
+                                f" < train_batch_size={prompt_bsz}; increase data.gen_batch_size"
+                            )
+                            # sorted() is stable: ties keep first-occurrence (shuffled dataloader)
+                            # order, so tie-breaking is deterministic and unbiased.
+                            selected_uids = sorted(
+                                prompt_uid2learnability, key=lambda u: -prompt_uid2learnability[u]
+                            )[:prompt_bsz]
+                            selected_uid_set = set(selected_uids)
 
-                        kept_traj_idxs = []
-                        for idx, traj_from_prompt_uid in enumerate(new_batch.non_tensor_batch["uid"]):
-                            if traj_from_prompt_uid in kept_prompt_uids:
-                                kept_traj_idxs.append(idx)
+                            kept_traj_idxs = [
+                                idx
+                                for idx, traj_from_prompt_uid in enumerate(new_batch.non_tensor_batch["uid"])
+                                if traj_from_prompt_uid in selected_uid_set
+                            ]
+                            batch = new_batch[kept_traj_idxs]
 
-                        new_batch = new_batch[kept_traj_idxs]
-                        batch = new_batch if batch is None else DataProto.concat([batch, new_batch])
+                            pool_scores = np.array(list(prompt_uid2learnability.values()))
+                            sel_scores = np.array([prompt_uid2learnability[u] for u in selected_uids])
+                            metrics["train/lilo_pool_learnability_mean"] = float(pool_scores.mean())
+                            metrics["train/lilo_pool_learnability_median"] = float(np.median(pool_scores))
+                            metrics["train/lilo_selected_learnability_mean"] = float(sel_scores.mean())
+                            metrics["train/lilo_selected_learnability_min"] = float(sel_scores.min())
+                            metrics["train/lilo_num_selected_zero_learnability"] = int((sel_scores == 0.0).sum())
+                            metrics["train/lilo_num_selected"] = len(selected_uids)
 
-                        prompt_bsz = self.config.data.train_batch_size
-                        if num_prompt_in_batch < prompt_bsz:
-                            print(f"{num_prompt_in_batch=} < {prompt_bsz=}")
-                            max_num_gen_batches = self.config.algorithm.filter_groups.max_num_gen_batches
-                            if max_num_gen_batches <= 0 or num_gen_batches < max_num_gen_batches:
-                                print(f"{num_gen_batches=}. Keep generating...")
-                                self.gen_steps += 1
-                                is_last_step = self.global_steps >= self.total_training_steps
-                                continue
-                            else:
-                                raise ValueError(
-                                    f"{num_gen_batches=} >= {max_num_gen_batches=}."
-                                    + " Generated too many. Please check if your data are too difficult."
-                                    + " You could also try set max_num_gen_batches=0 to enable endless trials."
-                                )
+                            if self.probe_filter is not None:
+                                # Feed realized p_hat of EVERY rolled-out prompt (not just the
+                                # Lilo-selected ones) into the replay buffer, then refit the
+                                # probe on schedule. new_batch still holds all trajectories.
+                                with marked_timer("probe_update", timing_raw):
+                                    uid2pid = {}
+                                    for uid, ei in zip(
+                                        new_batch.non_tensor_batch["uid"],
+                                        new_batch.non_tensor_batch["extra_info"],
+                                        strict=True,
+                                    ):
+                                        uid2pid.setdefault(uid, ei["problem_id"])
+                                    outcomes = [
+                                        (uid2pid[u], float(np.mean(vals)), len(vals))
+                                        for u, vals in prompt_uid2metric_vals.items()
+                                    ]
+                                    selected_pids = {uid2pid[u] for u in selected_uid_set}
+                                    metrics.update(
+                                        self.probe_filter.record_outcomes(
+                                            outcomes, selected_pids, step=self.global_steps
+                                        )
+                                    )
+                                    if not self.probe_filter.online:
+                                        # online mode refits after the actor update instead
+                                        metrics.update(self.probe_filter.maybe_refit(step=self.global_steps))
+                        elif selection_mode != "filter":
+                            raise ValueError(f"Unknown filter_groups.selection_mode: {selection_mode!r}")
                         else:
-                            # Align the batch
-                            traj_bsz = self.config.data.train_batch_size * self.config.actor_rollout_ref.rollout.n
-                            batch = batch[:traj_bsz]
+                            prompt_uid2metric_std = {}
+                            for prompt_uid, metric_vals in prompt_uid2metric_vals.items():
+                                prompt_uid2metric_std[prompt_uid] = np.std(metric_vals)
+
+                            kept_prompt_uids = [
+                                uid
+                                for uid, std in prompt_uid2metric_std.items()
+                                if std > 0 or len(prompt_uid2metric_vals[uid]) == 1
+                            ]
+                            num_prompt_in_batch += len(kept_prompt_uids)
+
+                            kept_traj_idxs = []
+                            for idx, traj_from_prompt_uid in enumerate(new_batch.non_tensor_batch["uid"]):
+                                if traj_from_prompt_uid in kept_prompt_uids:
+                                    kept_traj_idxs.append(idx)
+
+                            new_batch = new_batch[kept_traj_idxs]
+                            batch = new_batch if batch is None else DataProto.concat([batch, new_batch])
+
+                            prompt_bsz = self.config.data.train_batch_size
+                            if num_prompt_in_batch < prompt_bsz:
+                                print(f"{num_prompt_in_batch=} < {prompt_bsz=}")
+                                max_num_gen_batches = self.config.algorithm.filter_groups.max_num_gen_batches
+                                if max_num_gen_batches <= 0 or num_gen_batches < max_num_gen_batches:
+                                    print(f"{num_gen_batches=}. Keep generating...")
+                                    self.gen_steps += 1
+                                    is_last_step = self.global_steps >= self.total_training_steps
+                                    continue
+                                else:
+                                    raise ValueError(
+                                        f"{num_gen_batches=} >= {max_num_gen_batches=}."
+                                        + " Generated too many. Please check if your data are too difficult."
+                                        + " You could also try set max_num_gen_batches=0 to enable endless trials."
+                                    )
+                            else:
+                                # Align the batch
+                                traj_bsz = self.config.data.train_batch_size * self.config.actor_rollout_ref.rollout.n
+                                batch = batch[:traj_bsz]
 
                     self.checkpoint_manager.sleep_replicas()
 
@@ -342,6 +469,24 @@ class RayDAPOTrainer(RayPPOTrainer):
                             config=self.config.algorithm,
                         )
 
+                        # Optional (arm D): rescale the pg loss as if normalized by the number
+                        # of prompts with non-zero advantage instead of all prompts. Exact via
+                        # advantage scaling: every clip branch of the pg loss is linear in the
+                        # advantages, and a uniform factor commutes with token-mean/micro-batching.
+                        # KL and entropy terms are unaffected.
+                        if self.config.algorithm.get("nonzero_adv_renorm", False):
+                            adv = batch.batch["advantages"]
+                            uids = batch.non_tensor_batch["uid"]
+                            seq_nonzero = (adv.abs().amax(dim=-1) > 1e-12).cpu().numpy()
+                            nonzero_uids = {u for u, nz in zip(uids, seq_nonzero) if nz}
+                            n_prompts = len(set(uids))
+                            n_nz = len(nonzero_uids)
+                            cap = float(self.config.algorithm.get("nonzero_adv_renorm_cap", 16))
+                            factor = 1.0 if n_nz == 0 else min(n_prompts / n_nz, cap)
+                            batch.batch["advantages"] = adv * factor
+                            metrics["train/adv_renorm_factor"] = factor
+                            metrics["train/nonzero_adv_prompts"] = n_nz
+
                     # update critic
                     if self.use_critic:
                         with marked_timer("update_critic", timing_raw, "pink"):
@@ -354,6 +499,26 @@ class RayDAPOTrainer(RayPPOTrainer):
                         # update actor
                         with marked_timer("update_actor", timing_raw, "red"):
                             actor_output = self._update_actor(batch)
+
+                        # online probe: refresh the extraction model with the new
+                        # policy weights and refit, so the next select() scores
+                        # with the weights the probe was fit on; runs before
+                        # _save_checkpoint so the pickled probe matches this step
+                        if self.probe_filter is not None and self.probe_filter.online:
+                            with marked_timer("probe_weight_sync", timing_raw):
+                                state_dict = self.actor_rollout_wg.get_actor_hf_state_dict()[0]
+                                assert state_dict is not None
+                                metrics.update(
+                                    self.probe_filter.update_policy_weights(
+                                        state_dict, step=self.global_steps
+                                    )
+                                )
+                                del state_dict
+                            with marked_timer("probe_refit", timing_raw):
+                                metrics.update(self.probe_filter.refit_online(step=self.global_steps))
+                            assert self.probe_filter.weights_step == self.global_steps
+                            if self.probe_filter.buffer.ready(self.global_steps):
+                                assert self.probe_filter.last_refit_attempt_step == self.global_steps
 
                         # Check if ESI/training plan is close to expiration
                         esi_close_to_expiration = should_save_ckpt_esi(
@@ -416,9 +581,14 @@ class RayDAPOTrainer(RayPPOTrainer):
                 timing_raw = defaultdict(float)  # clear timing
 
                 metrics["train/num_gen_batches"] = num_gen_batches
+                metrics["train/num_zero_adv_prompts"] = num_zero_adv_prompts
+                metrics["train/num_gen_prompts"] = num_gen_prompts
+                metrics["train/zero_adv_prompt_frac"] = num_zero_adv_prompts / max(num_gen_prompts, 1)
                 batch = None
                 num_prompt_in_batch = 0
                 num_gen_batches = 0
+                num_zero_adv_prompts = 0
+                num_gen_prompts = 0
 
                 # TODO: make a canonical logger that supports various backend
                 logger.log(data=metrics, step=self.global_steps)

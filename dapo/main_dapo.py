@@ -115,7 +115,18 @@ class DAPOTaskRunner(BaseTaskRunner):
 def main(config):
     auto_set_device(config)
     config = migrate_legacy_reward_impl(config)
-    run_ppo(config, task_runner_class=ray.remote(num_cpus=1)(DAPOTaskRunner))
+    # The trainer's fit() runs inside the TaskRunner actor; with num_gpus=0 Ray hides
+    # every GPU from it. Grant it one when the probe filter's frozen reference model
+    # wants cuda (arm E launches with an extra device appended to CUDA_VISIBLE_DEVICES).
+    probe_filter = config.algorithm.get("probe_filter", None)
+    runner_gpus = (
+        1
+        if probe_filter is not None
+        and probe_filter.get("enable", False)
+        and str(probe_filter.get("device", "cuda:0")).startswith("cuda")
+        else 0
+    )
+    run_ppo(config, task_runner_class=ray.remote(num_cpus=1, num_gpus=runner_gpus)(DAPOTaskRunner))
 
 
 if __name__ == "__main__":
