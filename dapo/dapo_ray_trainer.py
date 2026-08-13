@@ -325,6 +325,33 @@ class RayDAPOTrainer(RayPPOTrainer):
                                 p_hat = float(np.mean(metric_vals))
                                 prompt_uid2learnability[prompt_uid] = p_hat * (1.0 - p_hat)
 
+                            audit_kept = (
+                                self.probe_filter.audit_kept_pids(self.global_steps)
+                                if self.probe_filter is not None
+                                else None
+                            )
+                            if audit_kept is not None:
+                                # Audit (eval_all_rollouts) mode: the whole pool was rolled
+                                # out, but Lilo may only train on the probe-kept prompts so
+                                # the training trajectory matches arm E; the rest were
+                                # rolled out for probe evaluation only. Restricting the
+                                # candidate dict (not prompt_uid2metric_vals, which must
+                                # stay full-pool for record_outcomes below) also keeps the
+                                # lilo_pool_* metrics on arm E's kept-pool semantics.
+                                uid2pid_audit = {}
+                                for uid, ei in zip(
+                                    new_batch.non_tensor_batch["uid"],
+                                    new_batch.non_tensor_batch["extra_info"],
+                                    strict=True,
+                                ):
+                                    uid2pid_audit.setdefault(uid, ei["problem_id"])
+                                prompt_uid2learnability = {
+                                    u: v
+                                    for u, v in prompt_uid2learnability.items()
+                                    if uid2pid_audit[u] in audit_kept
+                                }
+                                metrics["train/lilo_audit_candidates"] = len(prompt_uid2learnability)
+
                             prompt_bsz = self.config.data.train_batch_size
                             assert len(prompt_uid2learnability) >= prompt_bsz, (
                                 f"LILO pool has {len(prompt_uid2learnability)} prompt groups"
